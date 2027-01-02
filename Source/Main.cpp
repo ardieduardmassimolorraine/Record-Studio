@@ -1,6 +1,7 @@
 #include <JuceHeader.h>
 #include "Engine.h"
 #include "Views.h"
+#include "Recorder.h"
 
 namespace rs {
 
@@ -36,12 +37,19 @@ public:
         openB.onClick = [this] { openProject(); };
         saveB.onClick = [this] { choose ("*.record", true, [this] (juce::File f) { report (engine.toXml()->writeTo (f), "No se pudo guardar."); }); };
         exportB.onClick = [this] { choose ("*.wav", true, [this] (juce::File f) { report (exportWav (f), "No se pudo exportar."); }); };
-        audioB.onClick = [this] { audioDialog(); };
+        audioB.onClick = [this] { stop(); audioDialog(); };
         startB.onClick = [this] { stop(); };
-        playB.onClick = [this] { engine.playing = ! engine.playing.load(); };
+        playB.onClick = [this] { togglePlay(); };
+        recB.onClick = [this] { toggleRecord(); };
         loopB.setClickingTogglesState (true);
         loopB.setToggleState (true, juce::dontSendNotification);
         loopB.onClick = [this] { engine.loop = loopB.getToggleState(); };
+        metroB.setClickingTogglesState (true);
+        metroB.setToggleState (true, juce::dontSendNotification);
+        metroB.onClick = [this] { metronome = metroB.getToggleState(); };
+        monitorB.setClickingTogglesState (true);
+        monitorB.onClick = [this] { monitor = monitorB.getToggleState(); };
+        inputB.onClick = [this] { inputChannel = 1 - inputChannel.load(); inputB.setButtonText (inputChannel == 0 ? "Entrada 1" : "Entrada 2"); };
         folderB.onClick = [this] { pickFolder(); };
         for (int i = 0; i < 3; ++i) toggles()[i]->onClick = [this, i] { toggleWindow (i); };
 
@@ -49,7 +57,7 @@ public:
         tempo.setRange (40, 300, 1);
         tempo.setTextValueSuffix (" BPM");
         tempo.setValue (engine.bpm, juce::dontSendNotification);
-        tempo.onValueChange = [this] { const juce::ScopedLock sl (engine.lock); engine.bpm = tempo.getValue(); engine.cursor.rewind(); };
+        tempo.onValueChange = [this] { stop(); const juce::ScopedLock sl (engine.lock); engine.bpm = tempo.getValue(); };
         addAndMakeVisible (tempo);
 
         addAndMakeVisible (tree);
@@ -60,29 +68,86 @@ public:
         addAndMakeVisible (desk);
         for (auto* f : frames()) desk.addAndMakeVisible (f);
 
+        scratch.setSize (1, 16384);
         setSize (1280, 760);
-        setAudioChannels (0, 2);
-        lowLatency();
+        openAudio();
         startTimerHz (30);
     }
     ~Studio() override
     {
+        stop();
+        if (auto xml = deviceManager.createStateXml())
+        {
+            settingsFile().getParentDirectory().createDirectory();
+            xml->writeTo (settingsFile());
+        }
         shutdownAudio();
         tree.removeListener (this);
         setLookAndFeel (nullptr);
     }
 
-    void prepareToPlay (int, double sr) override { const juce::ScopedLock sl (engine.lock); engine.sampleRate = sr; engine.cursor.rewind(); }
+    void prepareToPlay (int block, double sr) override
+    {
+        const juce::ScopedLock sl (engine.lock);
+        scratch.setSize (1, juce::jmax (16384, block));
+        engine.sampleRate = sr;
+        engine.cursor.rewind();
+        countLeft = 0;
+    }
     void releaseResources() override {}
     void getNextAudioBlock (const juce::AudioSourceChannelInfo& info) override
     {
         juce::ScopedNoDenormals noDenormals;
-        info.clearActiveBufferRegion();
-        if (! engine.playing) return;
         const juce::ScopedLock sl (engine.lock);
-        auto* left = info.buffer->getWritePointer (0, info.startSample);
-        auto* right = info.buffer->getNumChannels() > 1 ? info.buffer->getWritePointer (1, info.startSample) : left;
-        if (! engine.render (engine.cursor, left, right, info.numSamples, engine.sampleRate, true)) engine.playing = false;
+        auto& buffer = *info.buffer;
+        const int n = juce::jmin (info.numSamples, scratch.getNumSamples());
+        // la entrada llega en el mismo buffer: copiarla antes de borrarlo
+        scratch.copyFrom (0, 0, buffer, juce::jmin (inputChannel.load(), buffer.getNumChannels() - 1), info.startSample, n);
+        inputPeak = scratch.getMagnitude (0, 0, n);
+        recorder.push (scratch.getReadPointer (0), n);
+        info.clearActiveBufferRegion();
+        auto* left = buffer.getWritePointer (0, info.startSample);
+        auto* right = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1, info.startSample) : left;
+
+        if (engine.playing)
+        {
+            const double beat = engine.stepSamples (engine.sampleRate) * 4;
+            const int head = juce::jmin (countLeft, n);
+            click (left, right, head, countIn - countLeft, beat);
+            countLeft -= head;
+            if (head < n)
+            {
+                const double from = engine.cursor.pos;
+                if (! engine.render (engine.cursor, left + head, right + head, n - head, engine.sampleRate, ! recorder.isActive()))
+                {
+                    if (recorder.isActive()) engine.cursor.pos += n - head;
+                    else engine.playing = false;
+                }
+                if (metronome) click (left + head, right + head, n - head, from, beat);
+            }
+            if (! wasPlaying) buffer.applyGainRamp (info.startSample, juce::jmin (n, 96), 0.0f, 1.0f);
+            wasPlaying = true;
+            lastL = left[n - 1];
+            lastR = right[n - 1];
+        }
+        else
+        {
+            // apagado suave para que no haya clic al parar
+            wasPlaying = false;
+            countLeft = 0;
+            for (int i = 0; i < n; ++i)
+            {
+                lastL *= 0.97f;
+                lastR *= 0.97f;
+                left[i] = lastL;
+                right[i] = lastR;
+            }
+        }
+        if (monitor)
+        {
+            juce::FloatVectorOperations::add (left, scratch.getReadPointer (0), n);
+            if (right != left) juce::FloatVectorOperations::add (right, scratch.getReadPointer (0), n);
+        }
     }
 
     void paint (G& g) override
@@ -103,32 +168,35 @@ public:
         g.drawText (juce::String (b / 4 + 1).paddedLeft ('0', 3) + "." + juce::String (b % 4 + 1) + "." + juce::String ((int) (beats * 4) % 4 + 1),
                     timeBox, juce::Justification::centred);
 
-        const float level = engine.playing ? engine.masterLevel.load() : 0.0f;
-        const float db = juce::Decibels::gainToDecibels (level, -60.0f);
-        g.setColour (ink::line);
-        g.fillRect (getWidth() - 190, 58, 176, 8);
-        g.setColour (level >= 1.0f ? ink::red : ink::green);
-        g.fillRect (getWidth() - 190, 58, (int) (176 * juce::jlimit (0.0f, 1.0f, (db + 60) / 60)), 8);
+        meter (g, "Master", 52, engine.playing ? engine.masterLevel.load() : 0.0f);
+        meter (g, "Entrada", 68, inputPeak.load());
 
         g.setColour (ink::muted);
         g.setFont (11.0f);
         if (auto* d = deviceManager.getCurrentAudioDevice())
-            g.drawText (d->getTypeName() + "  |  buffer " + juce::String (d->getCurrentBufferSizeSamples()) + " = "
-                            + juce::String (1000.0 * d->getCurrentBufferSizeSamples() / d->getCurrentSampleRate(), 1) + " ms",
-                        getWidth() - 520, 10, 506, 20, juce::Justification::centredRight);
+        {
+            const double ms = 1000.0 / d->getCurrentSampleRate();
+            g.drawText (d->getTypeName() + "  |  " + d->getName() + "  |  buffer " + juce::String (d->getCurrentBufferSizeSamples())
+                            + "  |  latencia ida y vuelta " + juce::String (ms * (d->getInputLatencyInSamples() + d->getOutputLatencyInSamples()), 1) + " ms"
+                            + (recorder.lostAudio() ? "  |  AVISO: el disco no alcanzo, revisa la toma" : ""),
+                        10, getHeight() - 20, getWidth() - 20, 18, juce::Justification::centredLeft);
+        }
     }
     void resized() override
     {
         auto a = getLocalBounds();
+        a.removeFromBottom (22);
         auto menu = a.removeFromTop (40).reduced (0, 7);
         menu.removeFromLeft (180);
         for (auto* b : { &newB, &openB, &saveB, &exportB, &audioB }) b->setBounds (menu.removeFromLeft (80).reduced (2, 0));
+        menu.removeFromLeft (20);
+        for (auto* b : { &metroB, &monitorB, &inputB }) b->setBounds (menu.removeFromLeft (100).reduced (2, 0));
         auto bar = a.removeFromTop (46).reduced (8, 6);
-        for (auto* b : { &startB, &playB, &loopB }) b->setBounds (bar.removeFromLeft (70).reduced (2, 0));
+        for (auto* b : { &startB, &playB, &recB, &loopB }) b->setBounds (bar.removeFromLeft (70).reduced (2, 0));
         timeBox = bar.removeFromLeft (150).reduced (6, 0);
         tempo.setBounds (bar.removeFromLeft (150));
-        bar.removeFromLeft (20);
-        for (auto* b : toggles()) b->setBounds (bar.removeFromLeft (110).reduced (2, 0));
+        bar.removeFromLeft (10);
+        for (auto* b : toggles()) b->setBounds (bar.removeFromLeft (100).reduced (2, 0));
         auto side = a.removeFromLeft (190).reduced (6);
         folderB.setBounds (side.removeFromTop (28));
         tree.setBounds (side.withTrimmedTop (6));
@@ -150,7 +218,8 @@ public:
     bool keyPressed (const juce::KeyPress& key) override
     {
         const int k = key.getKeyCode();
-        if (k == juce::KeyPress::spaceKey) { engine.playing = ! engine.playing.load(); return true; }
+        if (k == juce::KeyPress::spaceKey) { togglePlay(); return true; }
+        if (k == 'R') { toggleRecord(); return true; }
         if (k == juce::KeyPress::F5Key) { toggleWindow (0); return true; }
         if (k == juce::KeyPress::F6Key) { toggleWindow (1); return true; }
         if (k == juce::KeyPress::F9Key) { toggleWindow (2); return true; }
@@ -158,7 +227,7 @@ public:
     }
 
 private:
-    std::array<juce::TextButton*, 12> buttons() { return { &newB, &openB, &saveB, &exportB, &audioB, &startB, &playB, &loopB, &folderB, &listB, &rackB, &mixB }; }
+    std::array<juce::TextButton*, 16> buttons() { return { &newB, &openB, &saveB, &exportB, &audioB, &startB, &playB, &recB, &loopB, &folderB, &listB, &rackB, &mixB, &metroB, &monitorB, &inputB }; }
     std::array<juce::TextButton*, 3> toggles() { return { &listB, &rackB, &mixB }; }
     std::array<Frame*, 3> frames() { return { &listWin, &rackWin, &mixWin }; }
 
@@ -168,25 +237,97 @@ private:
         f->setVisible (! f->isVisible());
         if (f->isVisible()) f->toFront (false);
     }
+    void togglePlay()
+    {
+        if (recorder.isActive()) stop();
+        else engine.playing = ! engine.playing.load();
+    }
     void stop()
     {
         engine.playing = false;
+        if (recorder.isActive()) finishTake();
         const juce::ScopedLock sl (engine.lock);
         engine.cursor.rewind();
+    }
+    void toggleRecord()
+    {
+        if (recorder.isActive()) { stop(); return; }
+        auto* d = deviceManager.getCurrentAudioDevice();
+        if (d == nullptr || d->getActiveInputChannels().countNumberOfSetBits() == 0)
+        {
+            report (false, "No hay entrada de audio. Abre el boton Audio y activa la entrada de tu interfaz.");
+            return;
+        }
+        // graba en la pista de audio elegida o en la primera vacia
+        recTrack = selected >= 4 ? selected : 7;
+        if (engine.tracks[(size_t) recTrack].audio.getNumSamples() > 0)
+            for (int i = 4; i < kTracks; ++i)
+                if (engine.tracks[(size_t) i].audio.getNumSamples() == 0) { recTrack = i; break; }
+
+        engine.playing = false;
+        const auto folder = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("RECORD STUDIO").getChildFile ("Grabaciones");
+        const int latency = d->getInputLatencyInSamples() + d->getOutputLatencyInSamples();
+        if (! recorder.prepare (folder, engine.sampleRate)) { report (false, "No se pudo crear el archivo de grabacion."); return; }
+
+        const juce::ScopedLock sl (engine.lock);
+        const double barLength = engine.stepSamples (engine.sampleRate) * kSteps;
+        recBar = juce::jlimit (0, kBars - 1, (int) (engine.cursor.pos / barLength));
+        engine.cursor.rewind();
+        engine.cursor.pos = recBar * barLength;
+        countIn = countLeft = (int) barLength;   // un compas de cuenta previa
+        recorder.go (countIn + latency);
+        engine.playing = true;
+    }
+    void finishTake()
+    {
+        const auto file = recorder.stop();
+        if (file == juce::File()) return;
+        if (! engine.load (recTrack, file)) { report (false, "La toma quedo guardada, pero no se pudo cargar."); return; }
+        const juce::ScopedLock sl (engine.lock);
+        auto& t = engine.tracks[(size_t) recTrack];
+        if (! t.isLong()) { for (auto& s : t.steps) s = false; t.steps[0] = true; }
+        t.clips.clear();
+        t.clips.push_back ({ recBar, juce::jmin (kBars - recBar, engine.barsFor (t)) });
+    }
+    void click (float* left, float* right, int n, double pos, double beat)
+    {
+        const double length = engine.sampleRate * 0.03;
+        for (int i = 0; i < n; ++i)
+        {
+            const double x = std::fmod (pos + i, beat);
+            if (x >= length) continue;
+            const double hz = std::fmod (pos + i, beat * 4) < beat ? 1600.0 : 1000.0;
+            const float v = (float) (0.25 * std::sin (juce::MathConstants<double>::twoPi * hz * x / engine.sampleRate) * (1.0 - x / length));
+            left[i] += v;
+            if (right != left) right[i] += v;
+        }
+    }
+    void meter (G& g, const juce::String& name, int y, float level)
+    {
+        const int x = getWidth() - 150;
+        const float db = juce::Decibels::gainToDecibels (level, -60.0f);
+        g.setColour (ink::muted);
+        g.setFont (10.0f);
+        g.drawText (name, x - 48, y - 2, 44, 12, juce::Justification::centredRight);
+        g.setColour (ink::line);
+        g.fillRect (x, y, 136, 8);
+        g.setColour (level >= 0.99f ? ink::red : ink::green);
+        g.fillRect (x, y, (int) (136 * juce::jlimit (0.0f, 1.0f, (db + 60) / 60)), 8);
     }
     void timerCallback() override
     {
         playB.setButtonText (engine.playing ? "Pausa" : "Play");
+        recB.setButtonText (recorder.isActive() ? "Parar" : "Grabar");
+        recB.setToggleState (recorder.isActive(), juce::dontSendNotification);
+        if (recorder.isActive() && engine.cursor.pos >= kBars * kSteps * engine.stepSamples (engine.sampleRate)) stop();
         if (! engine.playing)
         {
             for (auto& t : engine.tracks) t.level = 0;
             engine.masterLevel = 0;
         }
-        for (auto* f : frames())
-        {
-            f->body.repaint();
-        }
+        for (auto* f : frames()) f->body.repaint();
         repaint (0, 0, getWidth(), 86);
+        repaint (0, getHeight() - 22, getWidth(), 22);
     }
 
     void selectionChanged() override {}
@@ -273,25 +414,37 @@ private:
         stream.release();
         return writer->writeFromAudioSampleBuffer (buffer, 0, total);
     }
-    void lowLatency()
+    static juce::File settingsFile()
     {
+        return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("RECORD STUDIO").getChildFile ("audio.xml");
+    }
+    // usa lo ultimo que elegiste; la primera vez prueba ASIO y luego Windows de baja latencia
+    void openAudio()
+    {
+        auto saved = juce::parseXML (settingsFile());
+        setAudioChannels (2, 2, saved.get());
+        if (saved != nullptr && deviceManager.getCurrentAudioDevice() != nullptr) return;
+        deviceManager.setCurrentAudioDeviceType ("ASIO", true);
+        auto* d = deviceManager.getCurrentAudioDevice();
+        if (d != nullptr && d->getTypeName() == "ASIO") return;
         deviceManager.setCurrentAudioDeviceType ("Windows Audio (Low Latency Mode)", true);
-        if (auto* d = deviceManager.getCurrentAudioDevice())
+        if ((d = deviceManager.getCurrentAudioDevice()) == nullptr)
         {
-            auto setup = deviceManager.getAudioDeviceSetup();
-            int best = d->getDefaultBufferSize();
-            for (int n : d->getAvailableBufferSizes())
-                if (n >= 128 && n < best) best = n;
-            setup.bufferSize = best;
-            deviceManager.setAudioDeviceSetup (setup, true);
+            deviceManager.initialiseWithDefaultDevices (2, 2);
+            return;
         }
-        else setAudioChannels (0, 2);
+        auto setup = deviceManager.getAudioDeviceSetup();
+        int best = d->getDefaultBufferSize();
+        for (int n : d->getAvailableBufferSizes())
+            if (n >= 128 && n < best) best = n;
+        setup.bufferSize = best;
+        deviceManager.setAudioDeviceSetup (setup, true);
     }
     void audioDialog()
     {
         juce::DialogWindow::LaunchOptions o;
-        auto* selector = new juce::AudioDeviceSelectorComponent (deviceManager, 0, 0, 2, 2, false, false, true, false);
-        selector->setSize (500, 400);
+        auto* selector = new juce::AudioDeviceSelectorComponent (deviceManager, 1, 2, 2, 2, false, false, true, false);
+        selector->setSize (500, 450);
         o.content.setOwned (selector);
         o.dialogTitle = "Audio";
         o.dialogBackgroundColour = ink::panel;
@@ -300,12 +453,21 @@ private:
 
     Look look;
     Engine engine;
+    Recorder recorder;
+    juce::AudioBuffer<float> scratch;
+    std::atomic<bool> metronome { true }, monitor { false };
+    std::atomic<int> inputChannel { 0 };
+    std::atomic<float> inputPeak { 0 };
+    int countIn = 0, countLeft = 0, recTrack = 4, recBar = 0;
+    float lastL = 0, lastR = 0;
+    bool wasPlaying = false;
     int selected = 4;
     bool placed = false;
     Rect timeBox;
     juce::TextButton newB { "Nuevo" }, openB { "Abrir" }, saveB { "Guardar" }, exportB { "Exportar" }, audioB { "Audio" },
-                     startB { "Inicio" }, playB { "Play" }, loopB { "Loop" }, folderB { "Carpeta de sonidos" },
-                     listB { "Playlist  F5" }, rackB { "Rack  F6" }, mixB { "Mezclador  F9" };
+                     startB { "Inicio" }, playB { "Play" }, recB { "Grabar" }, loopB { "Loop" }, folderB { "Carpeta de sonidos" },
+                     listB { "Playlist  F5" }, rackB { "Rack  F6" }, mixB { "Mezclador  F9" },
+                     metroB { "Metronomo" }, monitorB { "Monitor" }, inputB { "Entrada 1" };
     juce::Slider tempo;
     juce::TimeSliceThread thread { "explorador" };
     juce::WildcardFileFilter filter { "*.wav;*.mp3;*.aif;*.aiff;*.flac", "*", "Audio" };
@@ -337,7 +499,7 @@ struct Window : juce::DocumentWindow
 struct App : juce::JUCEApplication
 {
     const juce::String getApplicationName() override { return "RECORD STUDIO"; }
-    const juce::String getApplicationVersion() override { return "0.3.0"; }
+    const juce::String getApplicationVersion() override { return "0.4.0"; }
     void initialise (const juce::String&) override { window = std::make_unique<Window>(); }
     void shutdown() override { window = nullptr; }
     std::unique_ptr<Window> window;
