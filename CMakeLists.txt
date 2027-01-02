@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(RecordStudio VERSION 0.2.0)
+project(RecordStudio VERSION 0.4.0)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 include(FetchContent)
@@ -10,3 +10,11 @@ juce_generate_juce_header(RecordStudio)
 target_sources(RecordStudio PRIVATE Source/Main.cpp)
 target_compile_definitions(RecordStudio PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 DONT_SET_USING_JUCE_NAMESPACE=1)
 target_link_libraries(RecordStudio PRIVATE juce::juce_audio_utils juce::juce_recommended_config_flags)
+
+# Drivers ASIO (Focusrite, etc.). SDK de Steinberg usado bajo su opcion GPLv3
+if(WIN32)
+  FetchContent_Declare(asiosdk URL https://www.steinberg.net/asiosdk DOWNLOAD_NAME asiosdk.zip)
+  FetchContent_MakeAvailable(asiosdk)
+  target_include_directories(RecordStudio PRIVATE ${asiosdk_SOURCE_DIR}/common)
+  target_compile_definitions(RecordStudio PRIVATE JUCE_ASIO=1)
+endif()
