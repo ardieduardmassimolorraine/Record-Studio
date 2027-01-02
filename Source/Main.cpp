@@ -247,9 +247,10 @@ private:
             auto xml = juce::parseXML (f);
             if (xml == nullptr || ! xml->hasTagName ("recordstudio")) { report (false, "Ese archivo no es un proyecto valido."); return; }
             stop();
-            const auto missing = engine.fromXml (*xml);
+            const juce::String missing = engine.fromXml (*xml);
             tempo.setValue (engine.bpm, juce::dontSendNotification);
-            report (missing.isEmpty(), "No se encontraron estos sonidos:" + juce::String (juce::newLine) + missing);
+            const juce::String warning = juce::String ("No se encontraron estos sonidos:\n") + missing;
+            report (missing.isEmpty(), warning);
         });
     }
     bool exportWav (const juce::File& file)
