@@ -1,118 +1,258 @@
 #pragma once
 #include <JuceHeader.h>
+#include <array>
 #include <atomic>
-#include "Dsp.h"
+#include <vector>
 
-constexpr int kPat = 4, kDrums = 3, kSteps = 16, kKeys = 24, kBars = 16, kLow = 36;
+namespace rs {
+constexpr int kTracks = 8, kBars = 32, kSteps = 16;
 
-struct Song
+struct Clip { int start, len; };
+
+struct Track
 {
-    std::atomic<bool> drum[kPat][kDrums][kSteps] {};
-    std::atomic<bool> note[kPat][kKeys][kSteps] {};   // fila 0 = nota mas aguda
-    std::atomic<bool> clip[kPat][kBars] {};
-    std::atomic<float> autom[kBars] {};               // apertura del filtro
-    std::atomic<float> vol[6] {};   // 4 instrumentos, reverb, delay
-    std::atomic<float> bpm { 120.0f };
-    FxParams fx;
+    juce::String name, path;
+    juce::Colour colour;
+    juce::AudioBuffer<float> audio;
+    double rate = 44100;
+    bool steps[kSteps] {};
+    std::vector<Clip> clips;
+    float vol = 0.75f, pan = 0;
+    bool mute = false, solo = false;
+    std::atomic<float> level { 0 };
 
-    int length() const
+    // mas de 3 s = pista de audio; menos = golpe disparado por el rack
+    bool isLong() const { return audio.getNumSamples() > rate * 3; }
+    int clipAt (int bar) const
     {
-        int n = 1;
-        for (int p = 0; p < kPat; ++p)
-            for (int b = 0; b < kBars; ++b)
-                if (clip[p][b]) n = juce::jmax (n, b + 1);
-        return n;
+        for (int i = 0; i < (int) clips.size(); ++i)
+            if (bar >= clips[(size_t) i].start && bar < clips[(size_t) i].start + clips[(size_t) i].len) return i;
+        return -1;
     }
 };
 
-class Engine
+struct Cursor
 {
-public:
-    std::atomic<int> step { -1 };   // posicion global en pasos
-    struct Sample { juce::AudioBuffer<float> data; double rate = 44100; juce::String path; };
-    Sample samples[kDrums];
+    double pos = 0, voice[kTracks];
+    int step = -1;
+    Cursor() { rewind(); }
+    void rewind() { pos = 0; step = -1; for (auto& v : voice) v = -1; }
+};
 
-    void prepare (double sr)
-    {
-        rate = sr;
-        echo.assign ((size_t) (sr * 2), 0.0f);
-        fx.prepare (sr);
-        reset();
-    }
+struct Engine
+{
+    std::array<Track, kTracks> tracks;
+    juce::CriticalSection lock;
+    Cursor cursor;
+    double bpm = 120, sampleRate = 48000;
+    float master = 0.75f;
+    bool loop = true;
+    std::atomic<bool> playing { false };
+    std::atomic<float> masterLevel { 0 };
+
+    Engine() { reset(); }
+
     void reset()
     {
-        for (auto& a : drumAge) a = 1000;
-        std::fill (echo.begin(), echo.end(), 0.0f);
-        fx.reset(); pos = 0;
-        for (int i = 0; i < kKeys; ++i) { age[i] = 10; phase[i] = 0; }
-        next = 0; toNext = 0; low = 0; cutoff = 0.5f; step = -1;
-    }
-    Frame process (const Song& s, bool songMode, int pattern)
-    {
-        const double stepLen = rate * 60.0 / s.bpm / 4.0;
-        if (toNext <= 0)
+        const char* names[] = { "Kick", "Snare", "Hi-hat", "808 Bass", "Audio 1", "Audio 2", "Audio 3", "Voz" };
+        const juce::uint32 colours[] = { 0xffd8747c, 0xffd99a62, 0xffc9b866, 0xff6fbf9b, 0xff8f86d6, 0xff6d9fd0, 0xff9bb86a, 0xffc57fb4 };
+        const juce::ScopedLock sl (lock);
+        bpm = 120; master = 0.75f; cursor.rewind();
+        for (int i = 0; i < kTracks; ++i)
         {
-            if (next >= (songMode ? s.length() * kSteps : kSteps)) next = 0;
-            const int st = next % kSteps, bar = next / kSteps;
-            for (int p = 0; p < kPat; ++p)
+            auto& t = tracks[(size_t) i];
+            t.name = names[i]; t.colour = juce::Colour (colours[i]); t.path.clear();
+            t.vol = 0.75f; t.pan = 0; t.mute = t.solo = false;
+            t.clips.clear();
+            for (auto& s : t.steps) s = false;
+            synth (i);
+        }
+        for (int s = 0; s < kSteps; s += 4) { tracks[0].steps[s] = true; tracks[2].steps[s + 2] = true; }
+        tracks[1].steps[4] = tracks[1].steps[12] = true;
+        tracks[3].steps[0] = tracks[3].steps[10] = true;
+        for (int i = 0; i < 4; ++i) tracks[(size_t) i].clips.push_back ({ 0, 4 });
+    }
+
+    // sonidos de fabrica para que suene sin cargar nada
+    void synth (int i)
+    {
+        auto& t = tracks[(size_t) i];
+        t.rate = 44100;
+        const double lengths[] = { 0.5, 0.3, 0.1, 0.8 };
+        if (i > 3) { t.audio.setSize (1, 0); return; }
+        t.audio.setSize (1, (int) (lengths[i] * t.rate));
+        juce::Random rnd (7);
+        const double tp = juce::MathConstants<double>::twoPi;
+        float last = 0;
+        for (int n = 0; n < t.audio.getNumSamples(); ++n)
+        {
+            const double x = n / t.rate;
+            const float noise = rnd.nextFloat() * 2 - 1;
+            double v = 0;
+            if (i == 0) v = std::sin (tp * (50 * x + 100 * (1 - std::exp (-30 * x)) / 30)) * std::exp (-8 * x);
+            if (i == 1) v = noise * 0.5 * std::exp (-20 * x) + 0.4 * std::sin (tp * 180 * x) * std::exp (-30 * x);
+            if (i == 2) v = (noise - last) * 0.3 * std::exp (-60 * x);
+            if (i == 3) v = 0.7 * std::sin (tp * 55 * x) * std::exp (-3 * x);
+            last = noise;
+            const double fade = juce::jmin (1.0, (t.audio.getNumSamples() - n) / 200.0);
+            t.audio.setSample (0, n, (float) (v * fade));
+        }
+    }
+
+    double stepSamples (double sr) const { return sr * 60.0 / bpm / 4.0; }
+    int barsFor (const Track& t) const
+    {
+        if (! t.isLong()) return 1;
+        return juce::jlimit (1, kBars, (int) std::ceil (t.audio.getNumSamples() / t.rate / (240.0 / bpm)));
+    }
+    int lengthBars() const
+    {
+        int n = 1;
+        for (auto& t : tracks)
+            for (auto& c : t.clips) n = juce::jmax (n, c.start + c.len);
+        return n;
+    }
+
+    bool load (int i, const juce::File& file)
+    {
+        juce::AudioFormatManager formats;
+        formats.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> r (formats.createReaderFor (file));
+        if (r == nullptr || r->lengthInSamples < 2 || r->sampleRate <= 0) return false;
+        const int n = (int) juce::jmin (r->lengthInSamples, (juce::int64) (r->sampleRate * 600));
+        juce::AudioBuffer<float> data (juce::jmin (2, (int) r->numChannels), n);
+        if (! r->read (&data, 0, n, 0, true, true)) return false;
+        const juce::ScopedLock sl (lock);
+        auto& t = tracks[(size_t) i];
+        std::swap (t.audio, data);
+        t.rate = r->sampleRate;
+        t.path = file.getFullPathName();
+        t.name = file.getFileNameWithoutExtension();
+        return true;
+    }
+
+    // devuelve false cuando termina la cancion
+    bool render (Cursor& c, float* left, float* right, int n, double sr, bool canLoop)
+    {
+        const double step = stepSamples (sr), end = lengthBars() * kSteps * step;
+        bool anySolo = false;
+        for (auto& t : tracks) anySolo = anySolo || t.solo;
+        float gl[kTracks], gr[kTracks], peak[kTracks] {}, masterPeak = 0;
+        for (int i = 0; i < kTracks; ++i)
+        {
+            const auto& t = tracks[(size_t) i];
+            const float g = (t.mute || (anySolo && ! t.solo)) ? 0.0f : std::pow (t.vol / 0.75f, 2.0f);
+            gl[i] = g * juce::jmin (1.0f, 1.0f - t.pan);
+            gr[i] = g * juce::jmin (1.0f, 1.0f + t.pan);
+        }
+        const float mg = std::pow (master / 0.75f, 2.0f);
+        bool more = true;
+        for (int s = 0; s < n; ++s)
+        {
+            if (c.pos >= end)
             {
-                if (songMode ? ! s.clip[p][bar] : p != pattern) continue;
-                for (int d = 0; d < kDrums; ++d) if (s.drum[p][d][st]) drumAge[d] = 0;
-                for (int k = 0; k < kKeys; ++k) if (s.note[p][k][st]) age[k] = 0;
+                if (canLoop && loop) c.rewind();
+                else more = false;
             }
-            cutoff = songMode ? s.autom[bar].load() : 0.5f;
-            step = next++;
-            toNext += stepLen;
+            float l = 0, r = 0;
+            if (more)
+            {
+                const int now = (int) (c.pos / step), bar = now / kSteps;
+                if (now != c.step)
+                {
+                    c.step = now;
+                    for (int i = 0; i < kTracks; ++i)
+                    {
+                        const auto& t = tracks[(size_t) i];
+                        if (! t.isLong() && t.steps[now % kSteps] && t.clipAt (bar) >= 0) c.voice[i] = 0;
+                    }
+                }
+                for (int i = 0; i < kTracks; ++i)
+                {
+                    const auto& t = tracks[(size_t) i];
+                    double x = -1;
+                    if (t.isLong())
+                    {
+                        const int k = t.clipAt (bar);
+                        if (k >= 0) x = (c.pos - t.clips[(size_t) k].start * kSteps * step) * t.rate / sr;
+                    }
+                    else if (c.voice[i] >= 0) { x = c.voice[i]; c.voice[i] += t.rate / sr; }
+                    if (x < 0 || x >= t.audio.getNumSamples() - 1) continue;
+                    const int j = (int) x;
+                    const float f = (float) (x - j);
+                    const float* a = t.audio.getReadPointer (0);
+                    const float* b = t.audio.getReadPointer (t.audio.getNumChannels() - 1);
+                    const float va = (a[j] + f * (a[j + 1] - a[j])) * gl[i], vb = (b[j] + f * (b[j + 1] - b[j])) * gr[i];
+                    l += va; r += vb;
+                    peak[i] = juce::jmax (peak[i], std::abs (va), std::abs (vb));
+                }
+                c.pos += 1;
+            }
+            l = juce::jlimit (-1.0f, 1.0f, l * mg);
+            r = juce::jlimit (-1.0f, 1.0f, r * mg);
+            left[s] = l;
+            right[s] = r;
+            masterPeak = juce::jmax (masterPeak, std::abs (l), std::abs (r));
         }
-        toNext -= 1;
-
-        const double tp = juce::MathConstants<double>::twoPi, dt = 1.0 / rate;
-        const double k = drumAge[0], c = drumAge[1], h = drumAge[2];
-        const float noise = random.nextFloat() * 2 - 1;
-        double kick = std::sin (tp * (50 * k + 100 * (1 - std::exp (-30 * k)) / 30)) * std::exp (-8 * k);
-        double snare = noise * 0.7 * std::exp (-20 * c) + 0.5 * std::sin (tp * 180 * c) * std::exp (-30 * c);
-        double hat = (noise - lastNoise) * 0.5 * std::exp (-60 * h);
-        lastNoise = noise;
-        double* hits[] = { &kick, &snare, &hat };
-        for (int d = 0; d < kDrums; ++d)
-            if (samples[d].data.getNumSamples() > 0) *hits[d] = read (d);
-        for (auto& a : drumAge) a += dt;
-
-        double synth = 0;
-        for (int i = 0; i < kKeys; ++i)
-        {
-            if (age[i] > 1.5) continue;
-            const int midi = kLow + kKeys - 1 - i;
-            phase[i] = std::fmod (phase[i] + juce::MidiMessage::getMidiNoteInHertz (midi) * dt, 1.0);
-            synth += (2 * phase[i] - 1) * std::exp (-5 * age[i]) * juce::jmin (1.0, age[i] * 400);
-            age[i] += dt;
-        }
-        low += (0.01 + 0.5 * cutoff * cutoff) * (synth - low);
-
-        float out = (float) std::tanh (0.6 * (kick * s.vol[0] + snare * s.vol[1] + hat * s.vol[2] + low * s.vol[3]));
-
-        const size_t lag = (size_t) juce::jlimit (1.0, (double) echo.size() - 1, stepLen * 3);
-        const float e = echo[(pos + echo.size() - lag) % echo.size()];
-        echo[pos] = out + e * 0.4f;
-        pos = (pos + 1) % echo.size();
-        out += e * s.vol[5];
-        return fx.process (out, s.fx, s.vol[4]);
+        for (int i = 0; i < kTracks; ++i) tracks[(size_t) i].level = peak[i];
+        masterLevel = masterPeak;
+        return more;
     }
-private:
-    double read (int d) const
+
+    std::unique_ptr<juce::XmlElement> toXml() const
     {
-        const auto& sm = samples[d];
-        const double x = drumAge[d] * sm.rate;
-        if (x >= sm.data.getNumSamples() - 1) return 0;
-        const int i = (int) x;
-        const float a = sm.data.getSample (0, i), b = sm.data.getSample (0, i + 1);
-        return a + (b - a) * (x - i);
+        auto x = std::make_unique<juce::XmlElement> ("recordstudio");
+        x->setAttribute ("bpm", bpm);
+        x->setAttribute ("master", (double) master);
+        for (auto& t : tracks)
+        {
+            auto* e = x->createNewChildElement ("track");
+            juce::String steps, clips;
+            for (bool s : t.steps) steps << (s ? "1" : "0");
+            for (auto& c : t.clips) clips << c.start << ":" << c.len << " ";
+            e->setAttribute ("name", t.name);
+            e->setAttribute ("path", t.path);
+            e->setAttribute ("steps", steps);
+            e->setAttribute ("clips", clips);
+            e->setAttribute ("vol", (double) t.vol);
+            e->setAttribute ("pan", (double) t.pan);
+            e->setAttribute ("mute", t.mute);
+            e->setAttribute ("solo", t.solo);
+        }
+        return x;
     }
-    std::vector<float> echo;
-    size_t pos = 0;
-    Master fx;
-    double rate = 44100, toNext = 0, low = 0, drumAge[kDrums] {}, age[kKeys] {}, phase[kKeys] {};
-    float cutoff = 0.5f, lastNoise = 0;
-    int next = 0;
-    juce::Random random;
+
+    // devuelve los archivos de sonido que ya no se encontraron
+    juce::String fromXml (const juce::XmlElement& x)
+    {
+        reset();
+        juce::String missing;
+        bpm = juce::jlimit (40.0, 300.0, x.getDoubleAttribute ("bpm", 120));
+        master = juce::jlimit (0.0f, 1.0f, (float) x.getDoubleAttribute ("master", 0.75));
+        int i = 0;
+        for (auto* e : x.getChildIterator())
+        {
+            if (i >= kTracks) break;
+            const auto path = e->getStringAttribute ("path");
+            if (path.isNotEmpty() && ! (juce::File::isAbsolutePath (path) && load (i, juce::File (path)))) missing << path << juce::newLine;
+            const juce::ScopedLock sl (lock);
+            auto& t = tracks[(size_t) i++];
+            t.name = e->getStringAttribute ("name", t.name);
+            const auto steps = e->getStringAttribute ("steps");
+            for (int s = 0; s < kSteps; ++s) t.steps[s] = steps[s] == '1';
+            t.clips.clear();
+            for (auto& token : juce::StringArray::fromTokens (e->getStringAttribute ("clips"), " ", ""))
+                if (token.contains (":"))
+                {
+                    const int start = juce::jlimit (0, kBars - 1, token.getIntValue());
+                    t.clips.push_back ({ start, juce::jlimit (1, kBars - start, token.fromFirstOccurrenceOf (":", false, false).getIntValue()) });
+                }
+            t.vol = juce::jlimit (0.0f, 1.0f, (float) e->getDoubleAttribute ("vol", 0.75));
+            t.pan = juce::jlimit (-1.0f, 1.0f, (float) e->getDoubleAttribute ("pan", 0));
+            t.mute = e->getBoolAttribute ("mute");
+            t.solo = e->getBoolAttribute ("solo");
+        }
+        return missing;
+    }
 };
+}
