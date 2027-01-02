@@ -1,0 +1,26 @@
+name: Compilar EXE
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B build -A x64
+      - name: Compilar
+        shell: bash
+        run: |
+          cmake --build build --config Release 2>&1 | tee build.log || { grep -E "error [A-Z]+[0-9]+" build.log | head -10 | sed 's/^/::error::/'; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RECORD-STUDIO
+          path: build/RecordStudio_artefacts/Release/*.exe
+          if-no-files-found: error
+      - name: Publicar EXE
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "build/RecordStudio_artefacts/Release/RECORD STUDIO.exe" RECORD-STUDIO.exe
+          gh release create "v0.2.$GITHUB_RUN_NUMBER" RECORD-STUDIO.exe --target "$GITHUB_SHA" --prerelease --title "RECORD STUDIO 0.2.$GITHUB_RUN_NUMBER" --notes "Compilado por GitHub Actions"
